@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import unittest
 
 
@@ -57,6 +58,21 @@ def appear_after(model1: str, model2: str, priority_list: list[list[str]]) -> bo
 
 
 class ConversionOrderTest(unittest.TestCase):
+    def test_extract_model_imports_handles_fully_relative_import(self):
+        test_content = """
+from ... import initialization as init
+from ..qwen2_vl.modeling_qwen2_vl import Qwen2VLModel
+"""
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp_file:
+            tmp_file.write(test_content)
+            tmp_file_path = tmp_file.name
+
+        try:
+            model_imports = create_dependency_mapping.extract_model_imports_from_file(tmp_file_path)
+            self.assertIn("qwen2_vl.modeling_qwen2_vl", model_imports)
+        finally:
+            os.remove(tmp_file_path)
+
     def test_conversion_order(self):
         # Find the order
         priority_list, _ = create_dependency_mapping.find_priority_list(FILES_TO_PARSE)
