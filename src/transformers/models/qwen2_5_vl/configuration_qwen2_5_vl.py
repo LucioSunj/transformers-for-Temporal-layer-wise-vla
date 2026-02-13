@@ -4,7 +4,6 @@
 #             the file from the modular. If any change should be done, please apply the change to the
 #                          modular_qwen2_5_vl.py file directly. One of our CI enforces this.
 #                🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨🚨
-# coding=utf-8
 # Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
 #
 # This code is based on EleutherAI's GPT-NeoX library and the GPT-NeoX
@@ -213,8 +212,14 @@ class Qwen2_5_VLTextConfig(PretrainedConfig):
         layer_types=None,
         attention_dropout=0.0,
         rope_scaling=None,
+        temporal_memory_enabled: bool = False,
+        temporal_memory_layers: list[int] | None = None,
+        temporal_memory_capacity: int = 32,
+        temporal_memory_max_time_window: int | None = None,
+        temporal_memory_bias_scale: float = 1.0,
         **kwargs,
     ):
+        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
         self.vocab_size = vocab_size
         self.max_position_embeddings = max_position_embeddings
         self.hidden_size = hidden_size
@@ -258,7 +263,11 @@ class Qwen2_5_VLTextConfig(PretrainedConfig):
                 self.rope_scaling["type"] = "default"
             self.rope_scaling["rope_type"] = self.rope_scaling["type"]
         rope_config_validation(self, ignore_keys={"mrope_section"})
-        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+        self.temporal_memory_enabled = temporal_memory_enabled
+        self.temporal_memory_layers = temporal_memory_layers or []
+        self.temporal_memory_capacity = temporal_memory_capacity
+        self.temporal_memory_max_time_window = temporal_memory_max_time_window
+        self.temporal_memory_bias_scale = temporal_memory_bias_scale
 
 
 class Qwen2_5_VLConfig(PretrainedConfig):

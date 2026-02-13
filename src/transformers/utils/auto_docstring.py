@@ -1307,19 +1307,21 @@ def _process_parameter_type(param, param_name, func):
         param_type = param.annotation
         if "typing" in str(param_type):
             param_type = "".join(str(param_type).split("typing.")).replace("transformers.", "~")
-        elif hasattr(param_type, "__module__"):
+        elif hasattr(param_type, "__module__") and hasattr(param_type, "__name__"):
             param_type = f"{param_type.__module__.replace('transformers.', '~').replace('builtins', '')}.{param.annotation.__name__}"
             if param_type[0] == ".":
                 param_type = param_type[1:]
         else:
-            if False:
-                print(
-                    f"🚨 {param_type} for {param_name} of {func.__qualname__} in file {func.__code__.co_filename} has an invalid type"
-                )
+            param_type = str(param_type).replace("transformers.", "~")
+        if not isinstance(param_type, str):
+            param_type = str(param_type).replace("transformers.", "~")
         if "ForwardRef" in param_type:
             param_type = re.sub(r"ForwardRef\('([\w.]+)'\)", r"\1", param_type)
         if "Optional" in param_type:
             param_type = re.sub(r"Optional\[(.*?)\]", r"\1", param_type)
+            optional = True
+        if " | None" in param_type:
+            param_type = param_type.replace(" | None", "")
             optional = True
     else:
         param_type = ""
