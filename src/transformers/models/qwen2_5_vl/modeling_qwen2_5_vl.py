@@ -484,6 +484,7 @@ class _TemporalMemoryLayerState:
     values: torch.Tensor
     timesteps: torch.Tensor
     valid_mask: torch.Tensor
+    token_valid_mask: torch.Tensor
     num_entries: int
 
 
@@ -585,6 +586,7 @@ def _create_temporal_layer_state(
         values=torch.zeros((capacity, batch_size, seq_len, num_kv_heads, head_dim), device=device, dtype=dtype),
         timesteps=torch.zeros((capacity,), device=device, dtype=torch.long),
         valid_mask=torch.zeros((capacity,), device=device, dtype=torch.bool),
+        token_valid_mask=torch.zeros((capacity, batch_size, seq_len), device=device, dtype=torch.bool),
         num_entries=0,
     )
 
@@ -610,6 +612,10 @@ def _ensure_temporal_layer_state(
         or layer_state.keys.shape[2] != seq_len
         or layer_state.keys.shape[3] != num_kv_heads
         or layer_state.keys.shape[4] != head_dim
+        or not hasattr(layer_state, "token_valid_mask")
+        or layer_state.token_valid_mask.shape[0] != max(int(capacity), 1)
+        or layer_state.token_valid_mask.shape[1] != batch_size
+        or layer_state.token_valid_mask.shape[2] != seq_len
         or layer_state.keys.device != device
         or layer_state.keys.dtype != dtype
     )
@@ -633,6 +639,7 @@ def _store_temporal_kv(
     value_states: torch.Tensor,
     *,
     timestep: int,
+    action_token_mask: torch.Tensor | None = None,
 ) -> None:
     capacity = layer_state.keys.shape[0]
     if layer_state.num_entries >= capacity:
@@ -640,16 +647,35 @@ def _store_temporal_kv(
         layer_state.values = torch.roll(layer_state.values, shifts=-1, dims=0)
         layer_state.timesteps = torch.roll(layer_state.timesteps, shifts=-1, dims=0)
         layer_state.valid_mask = torch.roll(layer_state.valid_mask, shifts=-1, dims=0)
+        layer_state.token_valid_mask = torch.roll(layer_state.token_valid_mask, shifts=-1, dims=0)
         index = capacity - 1
         layer_state.num_entries = capacity
     else:
         index = layer_state.num_entries
         layer_state.num_entries += 1
 
-    layer_state.keys[index].copy_(key_states.detach())
-    layer_state.values[index].copy_(value_states.detach())
+    keys_to_store = key_states.detach()
+    values_to_store = value_states.detach()
+    if action_token_mask is None:
+        token_valid_mask = torch.ones(
+            keys_to_store.shape[:2], device=keys_to_store.device, dtype=torch.bool
+        )
+    else:
+        token_valid_mask = (~action_token_mask).to(device=keys_to_store.device, dtype=torch.bool)
+        if token_valid_mask.shape != keys_to_store.shape[:2]:
+            raise ValueError(
+                "action_token_mask shape must match key/value sequence shape for temporal memory write; "
+                f"got mask={tuple(token_valid_mask.shape)} vs expected={tuple(keys_to_store.shape[:2])}"
+            )
+        token_valid = token_valid_mask.unsqueeze(-1).unsqueeze(-1).to(keys_to_store.dtype)
+        keys_to_store = keys_to_store * token_valid
+        values_to_store = values_to_store * token_valid
+
+    layer_state.keys[index].copy_(keys_to_store)
+    layer_state.values[index].copy_(values_to_store)
     layer_state.timesteps[index] = int(timestep)
     layer_state.valid_mask[index] = True
+    layer_state.token_valid_mask[index].copy_(token_valid_mask)
 
 
 def _fuse_temporal_kv_with_alibi(
@@ -660,6 +686,7 @@ def _fuse_temporal_kv_with_alibi(
     timestep: int,
     max_time_window: int | None,
     bias_scale: float,
+    action_token_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if not bool(torch.any(layer_state.valid_mask).item()):
         return current_key_states, current_value_states
@@ -678,6 +705,7 @@ def _fuse_temporal_kv_with_alibi(
 
     history_keys = layer_state.keys.index_select(0, valid_indices)  # [n, b, t, k, h]
     history_values = layer_state.values.index_select(0, valid_indices)
+    history_token_valid_mask = layer_state.token_valid_mask.index_select(0, valid_indices)  # [n, b, t]
 
     batch_size, query_seq_len, num_kv_heads, head_dim = current_key_states.shape
     history_seq_len = history_keys.shape[2]
@@ -685,6 +713,9 @@ def _fuse_temporal_kv_with_alibi(
     # [n, b, t, k, h] -> [b, n*t, k, h]
     history_keys = history_keys.permute(1, 0, 2, 3, 4).reshape(batch_size, -1, num_kv_heads, head_dim)
     history_values = history_values.permute(1, 0, 2, 3, 4).reshape(batch_size, -1, num_kv_heads, head_dim)
+    history_token_valid_mask = history_token_valid_mask.permute(1, 0, 2).reshape(batch_size, -1)
+    if not bool(history_token_valid_mask.any().item()):
+        return current_key_states, current_value_states
 
     logits = torch.einsum("bskh,bfkh->bksf", current_key_states.float(), history_keys.float())
     logits = logits * (head_dim**-0.5)
@@ -694,10 +725,22 @@ def _fuse_temporal_kv_with_alibi(
     alibi_slopes = _get_alibi_slopes(num_kv_heads, device=logits.device)
     alibi_bias = -float(bias_scale) * alibi_slopes[:, None] * token_distances[None, :]
     logits = logits + alibi_bias[None, :, None, :]
+    history_valid = history_token_valid_mask[:, None, None, :]
+    logits = logits.masked_fill(~history_valid, torch.finfo(logits.dtype).min)
 
     weights = torch.softmax(logits, dim=-1)
+    weights = weights * history_valid.to(weights.dtype)
+    weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-9)
     key_context = torch.einsum("bksf,bfkh->bskh", weights, history_keys.float())
     value_context = torch.einsum("bksf,bfkh->bskh", weights, history_values.float())
+
+    # OFT action-token protection: zero out memory context at action token positions.
+    # When action_token_mask is None (e.g. GR00T), this block is skipped entirely.
+    if action_token_mask is not None:
+        non_action = (~action_token_mask).unsqueeze(-1).unsqueeze(-1)  # [B, S, 1, 1]
+        non_action = non_action.to(key_context.dtype)
+        key_context = key_context * non_action
+        value_context = value_context * non_action
 
     fused_keys = current_key_states + key_context.to(dtype=current_key_states.dtype)
     fused_values = current_value_states + value_context.to(dtype=current_value_states.dtype)
@@ -771,6 +814,7 @@ class Qwen2_5_VLAttention(nn.Module):
         temporal_memory_timestep = _parse_temporal_timestep(kwargs.pop("temporal_memory_timestep", None))
         temporal_memory_write = kwargs.pop("temporal_memory_write", True)
         temporal_memory_fuse = kwargs.pop("temporal_memory_fuse", True)
+        action_token_mask = kwargs.pop("action_token_mask", None)
 
         bsz, q_len, _ = hidden_states.size()
         query_states = self.q_proj(hidden_states)
@@ -814,6 +858,7 @@ class Qwen2_5_VLAttention(nn.Module):
                     timestep=temporal_memory_timestep,
                     max_time_window=temporal_memory_max_time_window,
                     bias_scale=temporal_memory_bias_scale,
+                    action_token_mask=action_token_mask,
                 )
                 key_states = fused_keys.transpose(1, 2).contiguous()
                 value_states = fused_values.transpose(1, 2).contiguous()
@@ -824,6 +869,7 @@ class Qwen2_5_VLAttention(nn.Module):
                     memory_input_keys,
                     memory_input_values,
                     timestep=temporal_memory_timestep,
+                    action_token_mask=action_token_mask,
                 )
 
         cos, sin = position_embeddings
